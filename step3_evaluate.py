@@ -63,44 +63,75 @@ regressor.eval()
 df = pd.read_parquet("data/processed/live_2018.parquet")
 print(f"2018 rows: {len(df):,}")
 
-# Encode categoricals — use SAME encoders fitted on training data
+# Drop unneeded columns immediately
+KEEP = list(set(['OP_CARRIER', 'ORIGIN', 'DEST', 'DELAYED', 'ARR_DELAY', 'HOUR'] + feat_cols))
+df = df[[c for c in KEEP if c in df.columns]]
+import gc; gc.collect()
+print("Trimmed columns.")
+
+# Encode categoricals — vectorised (no .apply())
+print("Encoding categoricals...")
 for col, enc_col in [('OP_CARRIER','CARRIER_ENC'),
                       ('ORIGIN','ORIGIN_ENC'),
                       ('DEST','DEST_ENC')]:
     le = encoders[col]
-    # Handle unseen labels (airports that appear in 2018 but not in training)
-    df[enc_col] = df[col].astype(str).apply(
-        lambda x: le.transform([x])[0] if x in le.classes_ else -1
-    )
+    lookup = {cls: i for i, cls in enumerate(le.classes_)}
+    df[enc_col] = df[col].astype(str).map(lookup).fillna(-1).astype(np.int32)
+print("Done encoding.")
 
-# Route avg delay from training lookup
-df['ROUTE_AVG_DELAY'] = df.apply(
-    lambda r: route_avg.get((r['ORIGIN'], r['DEST']), 10.0), axis=1
+# Route avg — vectorised
+print("Computing route averages...")
+df['ROUTE_AVG_DELAY'] = [
+    route_avg.get((o, d), 10.0)
+    for o, d in zip(df['ORIGIN'].astype(str), df['DEST'].astype(str))
+]
+print("Done route avg.")
+
+# Build feature matrix column by column (avoids float64 consolidation OOM)
+print("Extracting features...")
+arrays = []
+for col in feat_cols:
+    if col in df.columns:
+        arrays.append(df[col].fillna(0).values.astype(np.float32))
+    else:
+        print(f"  WARNING: {col} missing — filling zeros")
+        arrays.append(np.zeros(len(df), dtype=np.float32))
+X = np.column_stack(arrays)
+del arrays; gc.collect()
+
+# Validate before scaling
+assert X.shape[1] == scaler.n_features_in_, (
+    f"Feature mismatch: got {X.shape[1]}, scaler expects {scaler.n_features_in_}"
 )
+print(f"Feature matrix: {X.shape}")
 
-X = df[feat_cols].fillna(0).values.astype(np.float32)
+print("Scaling...")
 X = scaler.transform(X)
 Xt = torch.FloatTensor(X)
+del X; gc.collect()
 
 # True labels
 y_true_cls = df['DELAYED'].values
 y_true_reg = df['ARR_DELAY'].values
-
 # ── Run predictions ───────────────────────────────────────────────────────────
 print("Running predictions on 2018 data...")
+BATCH_SIZE = 16384
 with torch.no_grad():
-    y_prob  = classifier(Xt).numpy()          # probability of delay
-    y_pred_cls = (y_prob >= 0.5).astype(int)  # binary label
+    # Classifier in batches
+    y_prob_parts = []
+    for i in range(0, len(Xt), BATCH_SIZE):
+        y_prob_parts.append(classifier(Xt[i:i+BATCH_SIZE]).numpy())
+    y_prob     = np.concatenate(y_prob_parts)
+    y_pred_cls = (y_prob >= 0.5).astype(int)
 
-    # Regressor only on flights predicted as delayed
+    # Regressor in batches (delayed flights only)
     delayed_mask = y_pred_cls == 1
     Xt_delayed   = Xt[delayed_mask]
-    if delayed_mask.sum() > 0:
-        y_pred_min = regressor(Xt_delayed).numpy()
-    else:
-        y_pred_min = np.array([])
-
-y_true_reg_delayed = y_true_reg[delayed_mask]
+    y_pred_min_parts = []
+    for i in range(0, len(Xt_delayed), BATCH_SIZE):
+        y_pred_min_parts.append(regressor(Xt_delayed[i:i+BATCH_SIZE]).numpy())
+    y_pred_min = np.concatenate(y_pred_min_parts) if y_pred_min_parts else np.array([])
+    y_true_reg_delayed = y_true_reg[delayed_mask]  
 
 # ── Print text report ─────────────────────────────────────────────────────────
 print("\n" + "=" * 60)

@@ -133,7 +133,6 @@ def load_and_clean_one_year(year):
 def add_features(df, route_avg_lookup=None):
     """Add all engineered features to the merged DataFrame."""
     print("  Adding temporal features...")
-    df = df.copy()
 
     df['HOUR'] = (df['CRS_DEP_TIME'].fillna(0).astype(
         int) // 100).clip(0, 23).astype('int8')

@@ -16,6 +16,7 @@ from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.metrics import roc_auc_score, f1_score, mean_absolute_error
 import joblib
 import os
+import gc
 
 os.makedirs("models", exist_ok=True)
 
@@ -64,7 +65,7 @@ class FlightDelayNet(nn.Module):
     def forward(self, x):
         out = self.net(x).squeeze(-1)
         if self.task == 'classify':
-            return self.sigmoid(out)
+            return out
         return out   # raw value for regression
 
 
@@ -95,20 +96,33 @@ joblib.dump(encoders, "models/label_encoders.pkl")
 # ── Temporal train/val split ──────────────────────────────────────────────────
 # Train: 2009-2015, Validate: 2016-2017
 # NEVER do random split on time-series — this leaks future data into training.
-train_df = df[df['YEAR'] <= 2015].copy()
-val_df   = df[df['YEAR'] >= 2016].copy()
-print(f"\nTrain set (2009-2015): {len(train_df):,} rows")
-print(f"Val   set (2016-2017): {len(val_df):,} rows")
+# Extract columns one-by-one to avoid pandas consolidating into a giant float64 block
 
-# ── Prepare feature matrices ──────────────────────────────────────────────────
-X_train = train_df[FEATURE_COLS].fillna(0).values.astype(np.float32)
-X_val   = val_df  [FEATURE_COLS].fillna(0).values.astype(np.float32)
+train_mask = df['YEAR'] <= 2015
+val_mask   = ~train_mask
 
-y_cls_train = train_df['DELAYED'].values.astype(np.float32)
-y_cls_val   = val_df  ['DELAYED'].values.astype(np.float32)
+def extract_features_lowmem(df, mask, feature_cols):
+    arrays = []
+    for col in feature_cols:
+        arr = df.loc[mask, col].fillna(0).values.astype(np.float32)
+        arrays.append(arr)
+    return np.column_stack(arrays)  # shape: (n_rows, n_features)
 
-y_reg_train = train_df['ARR_DELAY'].values.astype(np.float32)
-y_reg_val   = val_df  ['ARR_DELAY'].values.astype(np.float32)
+print("\nExtracting train features (column by column to save RAM)...")
+X_train     = extract_features_lowmem(df, train_mask, FEATURE_COLS)
+y_cls_train = df.loc[train_mask, 'DELAYED'].values.astype(np.float32)
+y_reg_train = df.loc[train_mask, 'ARR_DELAY'].values.astype(np.float32)
+
+print("Extracting val features...")
+X_val       = extract_features_lowmem(df, val_mask, FEATURE_COLS)
+y_cls_val   = df.loc[val_mask, 'DELAYED'].values.astype(np.float32)
+y_reg_val   = df.loc[val_mask, 'ARR_DELAY'].values.astype(np.float32)
+
+print(f"\nTrain set (2009-2015): {len(X_train):,} rows")
+print(f"Val   set (2016-2017): {len(X_val):,} rows")
+
+del df, train_mask, val_mask
+gc.collect()
 
 # ── Scale features (critical for neural networks) ─────────────────────────────
 print("\nScaling features...")
@@ -151,7 +165,7 @@ opt_cls     = torch.optim.Adam(classifier.parameters(), lr=1e-3, weight_decay=1e
 scheduler   = torch.optim.lr_scheduler.StepLR(opt_cls, step_size=5, gamma=0.5)
 
 # BCELoss instead of BCEWithLogitsLoss because we already apply Sigmoid in forward()
-criterion_cls = nn.BCELoss(reduction='mean')
+criterion_cls = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 # Apply manual weighting inside training loop
 
 dataset_cls = TensorDataset(Xt, yt_cls)
@@ -166,7 +180,7 @@ for epoch in range(EPOCHS):
         preds = classifier(xb)
         # Manual pos_weight: weight each sample by its class weight
         weights = torch.where(yb == 1, pos_weight.squeeze(), torch.tensor(1.0))
-        loss = (criterion_cls(preds, yb) * weights).mean()
+        loss = criterion_cls(preds, yb)
         loss.backward()
         opt_cls.step()
         total_loss += loss.item()
@@ -176,7 +190,11 @@ for epoch in range(EPOCHS):
     # Evaluate on validation set
     classifier.eval()
     with torch.no_grad():
-        val_preds = classifier(Xv).numpy()
+        val_preds = []
+        for i in range(0, len(Xv), BATCH_SIZE):
+            batch = Xv[i:i+BATCH_SIZE]
+            val_preds.append(classifier(batch).numpy())
+        val_preds = np.concatenate(val_preds)
 
     auc = roc_auc_score(yv_cls.numpy(), val_preds)
     val_preds_bin = (val_preds >= 0.5).astype(int)
@@ -236,7 +254,11 @@ for epoch in range(EPOCHS):
 
     regressor.eval()
     with torch.no_grad():
-        val_preds_reg = regressor(Xv_reg).numpy()
+        val_preds_reg = []
+        for i in range(0, len(Xv_reg), BATCH_SIZE):
+            batch = Xv_reg[i:i+BATCH_SIZE]
+            val_preds_reg.append(regressor(batch).numpy())
+        val_preds_reg = np.concatenate(val_preds_reg)
 
     mae = mean_absolute_error(yv_reg_filtered.numpy(), val_preds_reg)
     print(f"  Epoch {epoch+1:2d}/{EPOCHS} | Loss: {total_loss/len(loader_reg):.4f} | MAE: {mae:.1f} min")
